@@ -23,6 +23,16 @@ VC_RE = re.compile(r"^(?P<prefix>\s*override_vertex_count\s*=\s*)(?P<value>\d+)(
 STRIDE_RE = re.compile(r"^(?P<prefix>\s*override_byte_stride\s*=\s*)(?P<value>\d+)(?P<suffix>\s*)$", re.I)
 COMMENT_RE = re.compile(r"^\s*;\s*(.*?)\s*$")
 GENERATED_SECTION_RE = re.compile(r"^TextureOverride(?P<mod>.+?)(?P<group>[A-Za-z0-9_]*?)(?P<kind>Blend|VertexLimitRaise|A|B|C)$", re.I)
+# "Arms (1280)": a mesh name followed by its vertex count, as XXMI writes it.
+MESH_COMMENT_RE = re.compile(r"^(?P<name>.*?\S)\s*\((?P<count>\d+)\)$")
+MESH_COMMENT_LINE_RE = re.compile(r"^(?P<lead>\s*;\s*)(?P<name>.*?\S)\s*\((?P<count>\d+)\)(?P<trail>\s*)$")
+HASH_RE = re.compile(r"^\s*hash\s*=\s*(?P<value>[0-9a-f]+)\s*$", re.I)
+MATCH_FIRST_INDEX_RE = re.compile(r"^\s*match_first_index\s*=\s*(?P<value>\d+)\s*$", re.I)
+SLOT_RE = re.compile(r"^\s*(?P<slot>ib|vb\d+)\s*=\s*(?:ref\s+)?(?P<resource>Resource\S+)\s*$", re.I)
+FILENAME_RE = re.compile(r"^(?P<prefix>\s*filename\s*=\s*)(?P<value>.*?)(?P<suffix>\s*)$", re.I)
+FORMAT_RE = re.compile(r"^\s*format\s*=\s*(?P<value>\S+)\s*$", re.I)
+INDEX_WIDTHS = {"dxgi_format_r32_uint": 4, "dxgi_format_r16_uint": 2}
+NON_DRAW_SUFFIXES = ("blend", "texcoord", "vertexlimitraise", "ib")
 
 
 class SyncError(RuntimeError):
@@ -65,6 +75,15 @@ class Mesh:
     tuple: Tuple3
     line: int
 
+    @property
+    def key(self) -> str:
+        return mesh_key(self.name)
+
+    @property
+    def vertex_count(self) -> int | None:
+        match = MESH_COMMENT_RE.match(self.name)
+        return int(match["count"]) if match else None
+
 
 @dataclass
 class GroupPlan:
@@ -73,6 +92,7 @@ class GroupPlan:
     target_lines: list[tuple[int, Tuple3]] = field(default_factory=list)
     mapping: dict[Tuple3, Tuple3] = field(default_factory=dict)
     confidence: str = ""
+    source_section: str = ""
 
 
 @dataclass
@@ -84,6 +104,13 @@ class Report:
     target_only: list[Tuple3] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     limits: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    resource_changes: list[str] = field(default_factory=list)
+
+
+def mesh_key(text: str) -> str:
+    """Normalize a mesh comment ("Arms (1280)") to the mesh name ("arms")."""
+    match = MESH_COMMENT_RE.match(text.strip())
+    return (match["name"] if match else text).strip().lower()
 
 
 def read_text(path: Path) -> tuple[str, str]:
@@ -164,11 +191,23 @@ def discover(directory: Path, source_arg: str | None, target_arg: str | None) ->
     return source, target
 
 
+def draw_group(name: str, mod_name: str) -> str | None:
+    """Group of a draw section of this mod, or None for any other section.
+
+    Unlike group_from_section this also accepts names without an A/B/C suffix, such as a
+    customized "TextureOverrideCharacterLegs" for a generated "TextureOverrideCharacterLegsA".
+    """
+    prefix = f"TextureOverride{mod_name}"
+    if not name.lower().startswith(prefix.lower()) or name.lower().endswith(NON_DRAW_SUFFIXES):
+        return None
+    return group_from_section(name, mod_name) or name[len(prefix):] or None
+
+
 def source_meshes(lines: Sequence[str], mod_name: str) -> dict[str, list[Mesh]]:
     result: dict[str, list[Mesh]] = defaultdict(list)
     for section in sections(lines):
-        group = group_from_section(section.name, mod_name)
-        if not group or section.name.lower().endswith(("blend", "texcoord", "vertexlimitraise", "ib")):
+        group = draw_group(section.name, mod_name)
+        if not group:
             continue
         pending: list[str] = []
         for index in range(section.start + 1, section.end):
@@ -191,14 +230,90 @@ def source_meshes(lines: Sequence[str], mod_name: str) -> dict[str, list[Mesh]]:
 def target_draws(lines: Sequence[str], mod_name: str) -> dict[str, list[tuple[int, Tuple3]]]:
     result: dict[str, list[tuple[int, Tuple3]]] = defaultdict(list)
     for section in sections(lines):
-        group = group_from_section(section.name, mod_name)
-        if not group or section.name.lower().endswith(("blend", "texcoord", "vertexlimitraise", "ib")):
+        if not draw_group(section.name, mod_name):
             continue
         for index in range(section.start + 1, section.end):
             match = INDEX_RE.match(lines[index])
             if match:
                 result[section.name].append((index, Tuple3.from_match(match)))
     return dict(result)
+
+
+def target_names(lines: Sequence[str], mod_name: str, known: set[str] | None = None) -> dict[str, dict[int, str]]:
+    """Mesh name for each drawindexed line of the target, read from its comments.
+
+    Customized INIs keep the generated "; Name (count)" comment above the condition that
+    wraps a draw. A name applies to the draws that follow it until the next name, the end of
+    the if-block it precedes, or the end of the top-level draw it precedes. Comments that do
+    not look like mesh names (and are not names known from the source) are ignored.
+    """
+    known = known or set()
+    result: dict[str, dict[int, str]] = defaultdict(dict)
+    for section in sections(lines):
+        if not draw_group(section.name, mod_name):
+            continue
+        current: str | None = None
+        depth = 0
+        for index in range(section.start + 1, section.end):
+            text = lines[index].strip()
+            comment = COMMENT_RE.match(lines[index])
+            if comment and comment.group(1):
+                if MESH_COMMENT_RE.match(comment.group(1)) or mesh_key(comment.group(1)) in known:
+                    current = mesh_key(comment.group(1))
+                continue
+            lowered = text.lower()
+            if re.match(r"^if\b", lowered):
+                depth += 1
+            elif lowered == "endif":
+                depth = max(depth - 1, 0)
+                if depth == 0:
+                    current = None
+            elif INDEX_RE.match(lines[index]):
+                if current:
+                    result[section.name][index] = current
+                if depth == 0:
+                    current = None
+    return dict(result)
+
+
+def section_identity(lines: Sequence[str]) -> dict[str, tuple[str, str]]:
+    """(hash, match_first_index) of every section that declares a hash."""
+    result: dict[str, tuple[str, str]] = {}
+    for section in sections(lines):
+        hash_value = first_index = None
+        for index in range(section.start + 1, section.end):
+            hm, fm = HASH_RE.match(lines[index]), MATCH_FIRST_INDEX_RE.match(lines[index])
+            if hm and hash_value is None:
+                hash_value = hm["value"].lower()
+            if fm and first_index is None:
+                first_index = fm["value"]
+        if hash_value:
+            result[section.name] = (hash_value, first_index or "0")
+    return result
+
+
+def pair_sections(source_lines: Sequence[str], target_lines: Sequence[str], src: dict[str, list[Mesh]], tgt: dict[str, list[tuple[int, Tuple3]]]) -> dict[str, str]:
+    """Pair each target draw section with the source draw section it should be synced from.
+
+    Sections pair by name first. A target section whose name does not exist in the source
+    (for example "...Legs" against a re-exported "...LegsA") pairs with the one unpaired
+    source section that has the same hash and match_first_index.
+    """
+    pairs: dict[str, str] = {}
+    by_lower = {name.lower(): name for name in src}
+    for name in tgt:
+        if name.lower() in by_lower:
+            pairs[name] = by_lower[name.lower()]
+    source_ids = section_identity(source_lines)
+    target_ids = section_identity(target_lines)
+    for name in tgt:
+        if name in pairs or name not in target_ids:
+            continue
+        taken = set(pairs.values())
+        candidates = [s for s in src if s not in taken and source_ids.get(s) == target_ids[name]]
+        if len(candidates) == 1:
+            pairs[name] = candidates[0]
+    return pairs
 
 
 def ordered_unique(values: Iterable[Tuple3]) -> list[Tuple3]:
@@ -242,6 +357,7 @@ def count_signature_mapping(old: list[Tuple3], new: list[Tuple3]) -> dict[Tuple3
             unmatched_old.append(key)
 
     unmatched_new = [key for key in new_groups if key not in used_new]
+    guessed: dict[Tuple3, Tuple3] = {}
     for old_key in unmatched_old:
         old_values = old_groups[old_key]
         candidates = [
@@ -252,17 +368,97 @@ def count_signature_mapping(old: list[Tuple3], new: list[Tuple3]) -> dict[Tuple3
         if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
             return None
         chosen = ranked[0][1]
-        result.update(zip(old_values, new_groups[chosen]))
+        guessed.update(zip(old_values, new_groups[chosen]))
         unmatched_new.remove(chosen)
+    if not order_preserved(guessed):
+        return None
+    result.update(guessed)
     return result if not unmatched_new and len(result) == len(old) else None
 
 
-def make_plans(src: dict[str, list[Mesh]], tgt: dict[str, list[tuple[int, Tuple3]]], explicit: dict[str, dict[Tuple3, Tuple3]]) -> tuple[list[GroupPlan], list[Tuple3], list[str]]:
+def order_preserved(mapping: dict[Tuple3, Tuple3]) -> bool:
+    """True when the mapped meshes keep their relative position in the index buffer.
+
+    Meshes whose index count changed are paired by nearest count, which is a guess. A
+    re-export keeps those meshes in the same relative order, so a guess that reorders them
+    has paired the wrong meshes (for example Bikini with UniformLeotard).
+    """
+    ordered = sorted(mapping, key=lambda value: (value.base, value.offset))
+    positions = [(mapping[value].base, mapping[value].offset) for value in ordered]
+    return positions == sorted(positions)
+
+
+def name_mapping(target_lines: Sequence[tuple[int, Tuple3]], line_names: dict[int, str], meshes: Sequence[Mesh]) -> dict[Tuple3, Tuple3]:
+    """Map target tuples to source tuples through the mesh names both INIs carry.
+
+    A name is used only when it labels exactly one source mesh and exactly one distinct
+    target tuple, and that tuple carries no other name. Everything else is left to the
+    count-based matching.
+    """
+    source_by_name: dict[str, list[Tuple3]] = defaultdict(list)
+    for mesh in meshes:
+        source_by_name[mesh.key].append(mesh.tuple)
+    names_of: dict[Tuple3, set[str]] = defaultdict(set)
+    tuples_of: dict[str, set[Tuple3]] = defaultdict(set)
+    for line, value in target_lines:
+        name = line_names.get(line)
+        if name:
+            names_of[value].add(name)
+            tuples_of[name].add(value)
+    result: dict[Tuple3, Tuple3] = {}
+    for value, names in names_of.items():
+        if len(names) != 1:
+            continue
+        name = next(iter(names))
+        if len(tuples_of[name]) == 1 and len(source_by_name.get(name, [])) == 1:
+            result[value] = source_by_name[name][0]
+    return result
+
+
+def residual_mapping(group: str, old: list[Tuple3], new: list[Tuple3]) -> tuple[dict[Tuple3, Tuple3], str]:
+    """Match the target tuples that names could not, using tuples and index counts."""
+    if not old:
+        return {}, ""
+    if old == new:
+        return dict(zip(old, new)), "exact tuples"
+    if len(old) == len(new):
+        signature_mapping = count_signature_mapping(old, new)
+        if not signature_mapping:
+            raise SyncError(
+                f"Ambiguous group {group}: source and target each have {len(old)} meshes, but reordered count signatures "
+                "do not produce a unique, order-preserving mapping. No file was changed. "
+                "Add the generated '; Name (count)' comments to the target draws or supply --mapping."
+            )
+        return signature_mapping, "count signatures with per-family order"
+    common = set(old) & set(new)
+    unmatched_old = [value for value in old if value not in common]
+    unmatched_new = [value for value in new if value not in common]
+    if len(unmatched_old) == len(unmatched_new) == 1:
+        mapping = {value: value for value in common}
+        mapping[unmatched_old[0]] = unmatched_new[0]
+        return mapping, "exact tuples plus one changed mesh"
+    raise SyncError(
+        f"Ambiguous group {group}: target has {len(old)} unique tuples, source has {len(new)} meshes. "
+        "No file was changed. Supply --mapping after reviewing the files."
+    )
+
+
+def make_plans(
+    src: dict[str, list[Mesh]],
+    tgt: dict[str, list[tuple[int, Tuple3]]],
+    explicit: dict[str, dict[Tuple3, Tuple3]],
+    names: dict[str, dict[int, str]] | None = None,
+    pairs: dict[str, str] | None = None,
+) -> tuple[list[GroupPlan], list[Tuple3], list[str]]:
+    names = names or {}
+    if pairs is None:
+        pairs = {group: group for group in tgt if group in src}
     plans: list[GroupPlan] = []
     target_only: list[Tuple3] = []
     warnings: list[str] = []
     for group, target_lines in tgt.items():
-        plan = GroupPlan(group=group, source_meshes=src.get(group, []), target_lines=target_lines)
+        source_section = pairs.get(group, "")
+        plan = GroupPlan(group=group, source_meshes=src.get(source_section, []), target_lines=target_lines, source_section=source_section)
         old = ordered_unique(value for _, value in target_lines)
         new = [mesh.tuple for mesh in plan.source_meshes]
         supplied = explicit.get(group.lower())
@@ -272,37 +468,23 @@ def make_plans(src: dict[str, list[Mesh]], tgt: dict[str, list[tuple[int, Tuple3
         elif not new:
             target_only.extend(old)
             plan.confidence = "target-only group (preserved)"
-        elif old == new:
-            plan.mapping = dict(zip(old, new))
-            plan.confidence = "exact tuples"
-        elif len(old) == len(new):
-            signature_mapping = count_signature_mapping(old, new)
-            if not signature_mapping:
-                raise SyncError(
-                    f"Ambiguous group {group}: source and target each have {len(old)} meshes, but reordered count signatures "
-                    "do not produce a unique mapping. No file was changed. Supply --mapping after reviewing the files."
-                )
-            plan.mapping = signature_mapping
-            plan.confidence = "count signatures with per-family order"
         else:
-            common = set(old) & set(new)
-            unmatched_old = [value for value in old if value not in common]
-            unmatched_new = [value for value in new if value not in common]
-            if len(unmatched_old) == len(unmatched_new) == 1:
-                plan.mapping = {value: value for value in common}
-                plan.mapping[unmatched_old[0]] = unmatched_new[0]
-                plan.confidence = "exact tuples plus one changed mesh"
+            named = name_mapping(target_lines, names.get(group, {}), plan.source_meshes)
+            used = set(named.values())
+            rest, how = residual_mapping(group, [v for v in old if v not in named], [v for v in new if v not in used])
+            plan.mapping = {**named, **rest}
+            if named and how:
+                plan.confidence = f"mesh names for {len(named)}, {how} for {len(rest)}"
+            elif named:
+                plan.confidence = "mesh names"
             else:
-                raise SyncError(
-                    f"Ambiguous group {group}: target has {len(old)} unique tuples, source has {len(new)} meshes. "
-                    "No file was changed. Supply --mapping after reviewing the files."
-                )
+                plan.confidence = how
         if plan.mapping and set(old) - set(plan.mapping):
             missing = set(old) - set(plan.mapping)
             raise SyncError(f"Mapping for {group} omits target tuples: {', '.join(v.compact() for v in missing)}")
         plans.append(plan)
-    for group in src.keys() - tgt.keys():
-        warnings.append(f"Source group {group} is absent from target and was not inserted")
+    for group in sorted(src.keys() - set(pairs.values())):
+        warnings.append(f"Source group {group} has no matching section in the target and was not synced")
     return plans, target_only, warnings
 
 
@@ -383,6 +565,131 @@ def apply_plans(lines: Sequence[str], plans: Sequence[GroupPlan]) -> list[str]:
     return output
 
 
+def update_comment_counts(lines: Sequence[str], src: dict[str, list[Mesh]], pairs: dict[str, str]) -> list[str]:
+    """Refresh the vertex count in "; Name (count)" comments of paired target sections."""
+    output = list(lines)
+    for section in sections(output):
+        meshes = src.get(pairs.get(section.name, ""), [])
+        by_name: dict[str, list[int]] = defaultdict(list)
+        for mesh in meshes:
+            if mesh.vertex_count is not None:
+                by_name[mesh.key].append(mesh.vertex_count)
+        for index in range(section.start + 1, section.end):
+            match = MESH_COMMENT_LINE_RE.match(output[index])
+            if not match:
+                continue
+            counts = by_name.get(mesh_key(match["name"]), [])
+            if len(counts) == 1 and int(match["count"]) != counts[0]:
+                output[index] = f"{match['lead']}{match['name']} ({counts[0]}){match['trail']}"
+    return output
+
+
+def section_slots(lines: Sequence[str]) -> dict[str, dict[str, set[str]]]:
+    """Buffer resources bound to ib/vbN in each section: {section: {slot: {resource}}}."""
+    result: dict[str, dict[str, set[str]]] = {}
+    for section in sections(lines):
+        slots: dict[str, set[str]] = defaultdict(set)
+        for index in range(section.start + 1, section.end):
+            match = SLOT_RE.match(lines[index])
+            if match:
+                slots[match["slot"].lower()].add(match["resource"])
+        if slots:
+            result[section.name] = dict(slots)
+    return result
+
+
+def resource_files(lines: Sequence[str]) -> dict[str, tuple[str, str | None, int]]:
+    """{resource name (lowercase): (filename, format, line index of filename)}."""
+    result: dict[str, tuple[str, str | None, int]] = {}
+    for section in sections(lines):
+        filename = file_line = fmt = None
+        for index in range(section.start + 1, section.end):
+            fm, km = FILENAME_RE.match(lines[index]), FORMAT_RE.match(lines[index])
+            if fm and filename is None:
+                filename, file_line = fm["value"], index
+            if km and fmt is None:
+                fmt = km["value"]
+        if filename is not None and file_line is not None:
+            result[section.name.lower()] = (filename, fmt, file_line)
+    return result
+
+
+def sync_resource_files(source_lines: Sequence[str], target_lines: Sequence[str], pairs: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Point target buffer resources at the files the source export now uses.
+
+    For every target section with a source counterpart (paired draw sections, and Blend,
+    Texcoord and other sections of the same name), the resource bound to each ib/vbN slot
+    must load the same file as the source's. A re-export that renames "Legs.ib" to
+    "LegsA.ib" would otherwise leave the target drawing new numbers from the stale file.
+    """
+    output = list(target_lines)
+    source_slots, target_slots = section_slots(source_lines), section_slots(target_lines)
+    source_files, target_files = resource_files(source_lines), resource_files(target_lines)
+    source_by_lower = {name.lower(): name for name in source_slots}
+    wanted: dict[str, str] = {}
+    for name, slots in target_slots.items():
+        counterpart = pairs.get(name) or source_by_lower.get(name.lower())
+        if not counterpart or counterpart not in source_slots:
+            continue
+        for slot, resources in slots.items():
+            source_resources = source_slots[counterpart].get(slot, set())
+            if len(resources) != 1 or len(source_resources) != 1:
+                continue  # Conditional or missing bindings are customizations; leave them.
+            target_resource, source_resource = next(iter(resources)).lower(), next(iter(source_resources)).lower()
+            if target_resource not in target_files or source_resource not in source_files:
+                continue
+            new_file = source_files[source_resource][0]
+            if target_files[target_resource][0].replace("\\", "/").lower() == new_file.replace("\\", "/").lower():
+                continue
+            if wanted.get(target_resource, new_file) != new_file:
+                raise SyncError(f"{target_resource} would need to load both {wanted[target_resource]} and {new_file}. No file was changed.")
+            wanted[target_resource] = new_file
+    changes: list[str] = []
+    for resource, new_file in sorted(wanted.items()):
+        old_file, _, index = target_files[resource]
+        match = FILENAME_RE.match(output[index]); assert match
+        output[index] = f"{match['prefix']}{new_file}{match['suffix']}"
+        changes.append(f"{old_file} -> {new_file}")
+    return output, changes
+
+
+def check_index_buffers(target_lines: Sequence[str], directory: Path, src: dict[str, list[Mesh]], pairs: dict[str, str], mod_name: str) -> None:
+    """Check the draws of every synced section against the index buffer file on disk.
+
+    The source's last mesh must end exactly at the end of the file (otherwise the export and
+    the file disagree), and no target draw may read past it.
+    """
+    files = resource_files(target_lines)
+    slots = section_slots(target_lines)
+    draws = target_draws(target_lines, mod_name)
+    problems: list[str] = []
+    for name, entries in draws.items():
+        meshes = src.get(pairs.get(name, ""), [])
+        resources = slots.get(name, {}).get("ib", set())
+        if not meshes or len(resources) != 1:
+            continue
+        resource = next(iter(resources)).lower()
+        if resource not in files:
+            continue
+        filename, fmt, _ = files[resource]
+        width = INDEX_WIDTHS.get((fmt or "").lower())
+        if not width:
+            continue
+        path = directory / filename.replace("\\", "/")
+        if not path.is_file():
+            problems.append(f"{name} loads {filename}, which does not exist")
+            continue
+        indices = path.stat().st_size // width
+        source_end = max(mesh.tuple.offset + mesh.tuple.count for mesh in meshes)
+        target_end = max(value.offset + value.count for _, value in entries)
+        if source_end != indices:
+            problems.append(f"{name}: the source meshes end at index {source_end}, but {filename} holds {indices} indices")
+        if target_end > indices:
+            problems.append(f"{name}: a draw reads up to index {target_end}, past the end of {filename} ({indices} indices)")
+    if problems:
+        raise SyncError("Index buffer check failed; no file was changed.\n  " + "\n  ".join(problems))
+
+
 def count_changed(old: Sequence[str], new: Sequence[str]) -> int:
     matcher = difflib.SequenceMatcher(a=old, b=new, autojunk=False)
     return sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal")
@@ -410,9 +717,12 @@ def print_report(report: Report, apply: bool, backup: Path | None) -> None:
     print(f"Mode: {'APPLIED' if apply else 'DRY RUN'}")
     print(f"Changed lines: {report.changed_lines}")
     for plan in report.groups:
-        print(f"Group {plan.group}: {len(plan.target_lines)} target draws, {len(plan.source_meshes)} source meshes, confidence={plan.confidence}")
+        paired = f" <- {plan.source_section}" if plan.source_section and plan.source_section != plan.group else ""
+        print(f"Group {plan.group}{paired}: {len(plan.target_lines)} target draws, {len(plan.source_meshes)} source meshes, confidence={plan.confidence}")
     for group, (draw, vertex, stride) in sorted(report.limits.items()):
         print(f"{group} draw/limit: {draw} / {vertex} / {stride}")
+    for change in report.resource_changes:
+        print(f"Resource file: {change}")
     if report.target_only:
         print("Preserved target-only tuples: " + ", ".join(value.compact() for value in sorted(set(report.target_only))))
     for warning in report.warnings:
@@ -431,6 +741,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--mapping", type=Path, help="JSON mapping file for an otherwise ambiguous customization")
     result.add_argument("--write-mapping-template", type=Path, help="Write the inferred mapping as JSON")
     result.add_argument("--diff", action="store_true", help="Print a unified diff")
+    result.add_argument(
+        "--allow-unsynced",
+        action="store_true",
+        help="Proceed even when a source draw section has no matching target section (it is then left unsynced)",
+    )
     return result
 
 
@@ -446,13 +761,24 @@ def main(argv: list[str] | None = None) -> int:
         mod_name = infer_mod_name(source, source_lines)
         src_mesh = source_meshes(source_lines, mod_name)
         tgt_draw = target_draws(target_lines, mod_name)
-        plans, target_only, warnings = make_plans(src_mesh, tgt_draw, load_mapping(args.mapping))
+        pairs = pair_sections(source_lines, target_lines, src_mesh, tgt_draw)
+        known_names = {mesh.key for meshes in src_mesh.values() for mesh in meshes}
+        names = target_names(target_lines, mod_name, known_names)
+        plans, target_only, warnings = make_plans(src_mesh, tgt_draw, load_mapping(args.mapping), names, pairs)
+        if warnings and not args.allow_unsynced:
+            raise SyncError(
+                "; ".join(warnings) + ". No file was changed. A half-synced INI breaks the mod: add the section to the "
+                "target, or pass --allow-unsynced if leaving it out is intended."
+            )
         limits = source_limits(source_lines, mod_name)
         updated = apply_plans(target_lines, plans)
         updated = replace_limits(updated, mod_name, limits)
+        updated = update_comment_counts(updated, src_mesh, pairs)
+        updated, resource_changes = sync_resource_files(source_lines, updated, pairs)
         source_tuple_set = {mesh.tuple for meshes in src_mesh.values() for mesh in meshes}
         verify(updated, mod_name, source_tuple_set, set(target_only), limits)
-        report = Report(source, target, count_changed(target_lines, updated), plans, target_only, warnings, limits)
+        check_index_buffers(updated, target.parent, src_mesh, pairs, mod_name)
+        report = Report(source, target, count_changed(target_lines, updated), plans, target_only, warnings, limits, resource_changes)
         if args.write_mapping_template:
             mapping_template(args.write_mapping_template, plans)
         if args.diff:

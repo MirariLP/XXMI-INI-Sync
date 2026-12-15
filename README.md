@@ -1,6 +1,6 @@
 # XXMI INI Sync
 
-!Created mostly by Codex with small additions by MirariLP!
+!Created mostly by AI with small additions by MirariLP!
 
 `xxmi_ini_sync.py` transfers generated mesh numbers into a customized XXMI INI while preserving its toggles, conditions, resources, textures, command lists, and target-only geometry.
 
@@ -58,7 +58,13 @@ The destination itself is never renamed; changes are written back to the exact t
 
 - Source meshes are identified from generated sections and their mesh comments. Each draw section/index buffer is mapped independently, because offsets can restart at zero in sections such as Hair A and Hair B.
 - Repeated target tuples are updated consistently across conditional branches.
-- Customized targets commonly omit per-mesh comments. Unchanged index-count families are matched first, including repeated counts in their local occurrence order. Changed-count families are accepted only when their frequency and nearest count produce a unique one-to-one match. This supports reordered exports without pairing unrelated meshes by global offset.
+- Meshes are matched by name first: the generated `; Name (count)` comment above a draw (or above the `if` block around it) names that draw in the target as well. A name is used only when it labels exactly one source mesh and one target draw.
+- Draws without a usable name fall back to index counts. Unchanged index-count families are matched first, including repeated counts in their local occurrence order. Changed-count families are accepted only when their frequency and nearest count produce a unique one-to-one match that keeps those meshes in their original order; a guess that reorders them is refused. This supports reordered exports without pairing unrelated meshes by global offset.
+- A target section whose name is not in the source (for example `TextureOverrideCharacterLegs` against a re-exported `TextureOverrideCharacterLegsA`) is paired with the source section that has the same `hash` and `match_first_index`.
+- When the source binds a paired section's `ib`/`vbN` slot to a different file (for example `CharacterLegsA.ib` instead of `CharacterLegs.ib`), the target resource's `filename` is updated to match.
+- Before writing, every synced section is checked against its index buffer on disk: the source meshes must end exactly at the end of the file, and no target draw may read past it.
+- The vertex counts in `; Name (count)` comments are refreshed from the source.
+- A source section with no counterpart in the target stops the run with exit code `2`, because a half-synced INI breaks the mod. Pass `--allow-unsynced` if leaving it out is intended.
 - Target-only groups are preserved and reported.
 - Numerically inconsistent conditional variants are not guessed. Start from a clean customized author INI or provide an explicit reviewed mapping.
 - Draw, `override_vertex_count`, and `override_byte_stride` are transferred for groups present in both files.

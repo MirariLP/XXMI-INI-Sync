@@ -194,5 +194,114 @@ drawindexed = 200, 700, 0
         self.assertIn("count signatures", plans[0].confidence)
 
 
+# Both meshes changed size. Nearest-count guessing pairs them crosswise (120 is nearer to
+# 100 than to 300), so only the names can match them correctly.
+RESIZED_SOURCE = """[TextureOverrideHeroBodyA]
+; Coat (50)
+drawindexed = 300, 0, 0
+; Belt (20)
+drawindexed = 100, 300, 0
+"""
+
+RESIZED_TARGET = """[TextureOverrideHeroBodyA]
+; Coat (20)
+if $coat == 1
+ drawindexed = 120, 0, 0
+endif
+; Belt (45)
+drawindexed = 280, 120, 0
+"""
+
+LEGS_SOURCE = """; Hero
+[TextureOverrideHeroLegsA]
+hash = 1234abcd
+match_first_index = 0
+ib = ResourceHeroLegsAIB
+; Boot (10)
+drawindexed = 30, 0, 0
+; Leg (40)
+drawindexed = 120, 30, 0
+[ResourceHeroLegsAIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = HeroLegsA.ib
+"""
+
+LEGS_TARGET = """; Hero custom
+[TextureOverrideHeroLegs]
+hash = 1234abcd
+match_first_index = 0
+ib = ResourceHeroLegsIB
+; Boot (9)
+if $boot == 0
+ drawindexed = 30, 0, 0
+endif
+; Leg (35)
+drawindexed = 100, 30, 0
+[ResourceHeroLegsIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = HeroLegs.ib
+"""
+
+
+class RenamedAndResizedTests(unittest.TestCase):
+    def plans(self, source: str, target: str) -> list[sync.GroupPlan]:
+        src = sync.source_meshes(source.splitlines(), "Hero")
+        tgt = sync.target_draws(target.splitlines(), "Hero")
+        names = sync.target_names(target.splitlines(), "Hero")
+        return sync.make_plans(src, tgt, {}, names)[0]
+
+    def test_mesh_names_match_resized_meshes(self) -> None:
+        mapping = self.plans(RESIZED_SOURCE, RESIZED_TARGET)[0].mapping
+        self.assertEqual(mapping[sync.Tuple3(120, 0, 0)], sync.Tuple3(300, 0, 0))
+        self.assertEqual(mapping[sync.Tuple3(280, 120, 0)], sync.Tuple3(100, 300, 0))
+
+    def test_count_guess_that_reorders_meshes_is_refused(self) -> None:
+        unnamed = "\n".join(line for line in RESIZED_TARGET.splitlines() if not line.startswith(";"))
+        with self.assertRaises(sync.SyncError):
+            self.plans(RESIZED_SOURCE, unnamed)
+
+    def write_legs(self, path: Path, new_ib_indices: int = 150) -> Path:
+        (path / "disabled Hero.ini").write_text(LEGS_SOURCE, encoding="utf-8")
+        (path / "HeroLegsA.ib").write_bytes(b"\0" * 4 * new_ib_indices)
+        (path / "HeroLegs.ib").write_bytes(b"\0" * 4 * 130)
+        target = path / "Hero.ini"
+        target.write_text(LEGS_TARGET, encoding="utf-8")
+        return target
+
+    def test_renamed_section_is_paired_and_its_resource_follows(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = self.write_legs(Path(folder))
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 0)
+            result = target.read_text(encoding="utf-8")
+            self.assertIn("drawindexed = 120, 30, 0", result)
+            self.assertIn("filename = HeroLegsA.ib", result)
+            self.assertIn("; Leg (40)", result)
+            self.assertIn("; Boot (10)", result)
+            self.assertIn("if $boot == 0", result)
+
+    def test_index_buffer_size_mismatch_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = self.write_legs(Path(folder), new_ib_indices=140)
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 2)
+            self.assertEqual(target.read_text(encoding="utf-8"), LEGS_TARGET)
+
+    def test_missing_index_buffer_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = self.write_legs(Path(folder))
+            (Path(folder) / "HeroLegsA.ib").unlink()
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 2)
+            self.assertEqual(target.read_text(encoding="utf-8"), LEGS_TARGET)
+
+    def test_unsynced_source_section_fails_unless_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            target = self.write_legs(path)
+            target.write_text(LEGS_TARGET.replace("hash = 1234abcd", "hash = ffffffff"), encoding="utf-8")
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 2)
+            self.assertEqual(sync.main(["--directory", folder, "--allow-unsynced"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
