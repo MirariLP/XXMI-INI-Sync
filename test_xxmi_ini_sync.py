@@ -302,6 +302,140 @@ class RenamedAndResizedTests(unittest.TestCase):
             self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 2)
             self.assertEqual(sync.main(["--directory", folder, "--allow-unsynced"]), 0)
 
+    def write_command_list_mod(self, path: Path, target_text: str = "") -> Path:
+        (path / "disabled Hero.ini").write_text(COMMAND_LIST_SOURCE, encoding="utf-8")
+        (path / "HeroBodyA2.ib").write_bytes(b"\0" * 4 * 90)
+        (path / "HeroBodyA.ib").write_bytes(b"\0" * 4 * 81)
+        target = path / "Hero.ini"
+        target.write_text(target_text or COMMAND_LIST_TARGET, encoding="utf-8")
+        return target
+
+    def test_draws_in_a_command_list_are_synced(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = self.write_command_list_mod(Path(folder))
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 0)
+            result = target.read_text(encoding="utf-8")
+            self.assertIn("\ndrawindexed = 30, 0, 0", result)
+            self.assertIn("\tdrawindexed = 60, 30, 0", result)
+            self.assertIn("; Shirt (20)", result)
+            self.assertIn("filename = HeroBodyA2.ib", result)
+            # Every runner still runs the same list; nothing else is touched.
+            self.assertEqual(result.count("run = CommandListHeroBodyA"), 2)
+            self.assertEqual(result.count("run = CommandList\\ZZMI\\SetTextures"), 2)
+            self.assertIn("if $shirt == 0", result)
+
+    def test_command_list_run_by_two_source_sections_is_refused(self) -> None:
+        shared = COMMAND_LIST_TARGET.replace(
+            "[TextureOverrideHeroLoDBodyA]",
+            "[TextureOverrideHeroHairA]\nhash = 1234abcd\nmatch_first_index = 0\nrun = CommandListHeroBodyA\n\n"
+            "[TextureOverrideHeroLoDBodyA]",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            target = self.write_command_list_mod(Path(folder), shared)
+            self.assertEqual(sync.main(["--directory", folder, "--apply", "--no-backup"]), 2)
+            self.assertEqual(target.read_text(encoding="utf-8"), shared)
+
+
+    def test_limits_in_command_lists_and_lod_sections_follow(self) -> None:
+        target = TARGET.replace(
+            "[TextureOverrideHeroBodyBlend]\ndraw = 100,0\n",
+            "[TextureOverrideHeroBodyBlend]\nrun = CommandListHeroBodyBlend\n"
+            "[TextureOverrideHeroLoDBodyBlend]\nrun = CommandListHeroBodyBlend\n"
+            "[CommandListHeroBodyBlend]\nif DRAW_TYPE == 1\n\tdraw = 100, 0\nendif\n",
+        ).replace(
+            "[TextureOverrideHeroBodyVertexLimitRaise]\n",
+            "[TextureOverrideHeroBodyVertexLimitRaise]\noverride_vertex_count = 100\noverride_byte_stride = 40\n"
+            "[TextureOverrideHeroLoDBodyVertexLimitRaise]\noverride_vertex_count = 100\noverride_byte_stride = 40\n"
+            "[TextureOverrideHeroLoD2BodyVertexLimitRaise]\noverride_vertex_count = 100\noverride_byte_stride = 40\n",
+        )
+        limits = sync.source_limits(SOURCE.splitlines(), "Hero")
+        with self.assertRaises(sync.SyncError):  # the stale values are caught ...
+            sync.verify(target.splitlines(), "Hero", set(), {sync.Tuple3(27, 0, 0), sync.Tuple3(54, 27, 0), sync.Tuple3(21, 0, 0), sync.Tuple3(99, 0, 0)}, limits)
+        updated = sync.replace_limits(target.splitlines(), "Hero", limits)
+        rendered = "\n".join(updated)
+        self.assertIn("\tdraw = 120, 0", rendered)  # ... and replaced, spacing kept
+        self.assertNotIn("100", rendered)
+        self.assertEqual(rendered.count("override_vertex_count = 120"), 3)
+        self.assertEqual(rendered.count("run = CommandListHeroBodyBlend"), 2)
+        sync.verify(updated, "Hero", set(), {sync.Tuple3(27, 0, 0), sync.Tuple3(54, 27, 0), sync.Tuple3(21, 0, 0), sync.Tuple3(99, 0, 0)}, limits)
+
+
+    def test_duplicate_names_take_their_own_mesh_count(self) -> None:
+        source = (
+            "[TextureOverrideHeroBodyA]\n; ObjectName (10)\ndrawindexed = 30, 0, 0\n"
+            "; ObjectName.001 (20)\ndrawindexed = 60, 30, 0\n"
+        )
+        target = (
+            "[TextureOverrideHeroBodyA]\nif $variant == 0\n\t; ObjectName (9)\n\tdrawindexed = 27, 0, 0\n"
+            "else if $variant == 1\n\t; ObjectName (9)\n\tdrawindexed = 54, 27, 0\nendif\n"
+        )
+        src = sync.source_meshes(source.splitlines(), "Hero")
+        tgt = sync.target_draws(target.splitlines(), "Hero")
+        names = sync.target_names(target.splitlines(), "Hero")
+        plans, _, _ = sync.make_plans(src, tgt, {}, names)
+        self.assertEqual(plans[0].confidence, "mesh names")
+        updated = sync.apply_plans(target.splitlines(), plans)
+        updated = sync.update_comment_counts(updated, src, {"TextureOverrideHeroBodyA": "TextureOverrideHeroBodyA"})
+        self.assertEqual(
+            [line.strip() for line in updated if line.strip().startswith(("; ", "drawindexed"))],
+            ["; ObjectName (10)", "drawindexed = 30, 0, 0", "; ObjectName (20)", "drawindexed = 60, 30, 0"],
+        )
+
+
+COMMAND_LIST_SOURCE = """; Hero
+[TextureOverrideHeroBodyA]
+hash = 1234abcd
+match_first_index = 0
+ib = ResourceHeroBodyAIB
+; Arm (10)
+drawindexed = 30, 0, 0
+; Shirt (20)
+drawindexed = 60, 30, 0
+[TextureOverrideHeroHairA]
+hash = 5678abcd
+match_first_index = 0
+; Hair (5)
+drawindexed = 12, 0, 0
+[ResourceHeroBodyAIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = HeroBodyA2.ib
+"""
+
+COMMAND_LIST_TARGET = """; Hero custom
+[TextureOverrideHeroBodyA]
+hash = 1234abcd
+match_first_index = 0
+run = CommandListHeroBodyA
+run = CommandList\\ZZMI\\SetTextures
+
+[TextureOverrideHeroLoDBodyA]
+hash = 9999abcd
+match_first_index = 0
+run = CommandListHeroBodyA
+run = CommandList\\ZZMI\\SetTextures
+
+[TextureOverrideHeroHairA]
+hash = 5678abcd
+match_first_index = 0
+; Hair (5)
+drawindexed = 12, 0, 0
+
+[CommandListHeroBodyA]
+ib = ResourceHeroBodyAIB
+; Arm (10)
+drawindexed = 27, 0, 0
+; Shirt (18)
+if $shirt == 0
+\tdrawindexed = 54, 27, 0
+endif
+
+[ResourceHeroBodyAIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = HeroBodyA.ib
+"""
+
 
 if __name__ == "__main__":
     unittest.main()

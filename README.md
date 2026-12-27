@@ -2,38 +2,33 @@
 
 !Created mostly by AI with small additions by MirariLP!
 
-`xxmi_ini_sync.py` transfers generated mesh numbers into a customized XXMI INI while preserving its toggles, conditions, resources, textures, command lists, and target-only geometry.
+When you re-export a mod with XXMI Tools, the new INI has new mesh numbers, but your customized INI (toggles, conditions, textures, command lists) still has the old ones. `xxmi_ini_sync.py` copies the new numbers into your customized INI and leaves everything else as it is.
 
-Python 3.10 or newer is required. The tool has no third-party dependencies.
+Python 3.10 or newer is required. The tool has no other dependencies.
 
-## Normal use
+> **Tested only with Zenless Zone Zero (ZZMI).** Other XXMI games (GIMI, SRMI, WWMI, ...) may work, but probably won't, because their exported INIs are structured differently. Always do a dry run first and check the result in game.
 
-The command needs two locations:
+How the tool matches meshes and what it checks is described in [HOW_IT_WORKS.md](HOW_IT_WORKS.md).
 
-- The first path is the location of this program: `xxmi_ini_sync.py`.
-- `--directory` is the mod folder containing the source and target INI files.
+## Usage
 
-Open PowerShell in the cloned `XXMI-INI-Sync` repository, then enter the mod directory when prompted:
+1. Re-export the mod. The freshly generated INI should be named `disabled <Name>.ini` (for example `disabled Character.ini`; rename it if needed), so XXMI does not load it, and sit next to your customized INI.
+2. Do a dry run. It shows what would change and writes nothing:
 
-```powershell
-$modDirectory = Read-Host "Path to the mod directory"
-python .\xxmi_ini_sync.py --directory $modDirectory --diff
-```
+   ```powershell
+   $modDirectory = Read-Host "Path to the mod directory"
+   python .\xxmi_ini_sync.py --directory $modDirectory --diff
+   ```
 
-Apply after reviewing the report:
+3. If the changes look right, apply them:
 
-```powershell
-python .\xxmi_ini_sync.py --directory $modDirectory --apply
-```
+   ```powershell
+   python .\xxmi_ini_sync.py --directory $modDirectory --apply
+   ```
 
-You can also pass a path variable that you defined yourself:
+Run these from the cloned `XXMI-INI-Sync` folder. `$modDirectory` can also be set directly, for example `$modDirectory = "C:\XXMI Launcher\ZZMI\Mods\Character"`.
 
-```powershell
-python .\xxmi_ini_sync.py --directory $modDirectory --diff
-python .\xxmi_ini_sync.py --directory $modDirectory --apply
-```
-
-If PowerShell is open inside the mod folder, enter the program path when prompted and use `--directory .`:
+If PowerShell is already open in the mod folder, give the path to the program instead and use `--directory .`:
 
 ```powershell
 $programPath = Read-Host "Path to xxmi_ini_sync.py"
@@ -41,7 +36,14 @@ python $programPath --directory . --diff
 python $programPath --directory . --apply
 ```
 
-By default, it selects the single `disabled *.ini` as source. If the source is `disabled Character.ini`, it prefers an exact target named `Character.ini`; otherwise it uses the single non-disabled `.ini` whose filename contains `Character`. If multiple files match, specify the target explicitly.
+Applying first saves a copy of your INI as `<name>.ini.<date>-<time>.bak` next to it. To undo the sync, delete the INI and rename the `.bak` back.
+
+### Which files are used
+
+- **Source** (the new numbers): the single `disabled *.ini` in the mod folder.
+- **Target** (your customized INI): for `disabled Character.ini`, the file `Character.ini`. If that does not exist, the one other INI whose name contains `Character`.
+
+If the folder has several candidates, name the files yourself:
 
 ```powershell
 python .\xxmi_ini_sync.py `
@@ -51,29 +53,47 @@ python .\xxmi_ini_sync.py `
   --apply
 ```
 
-Applying creates a timestamped `.bak` beside the target. Use `--no-backup` only when another backup already exists.
-The destination itself is never renamed; changes are written back to the exact target filename.
+## What gets updated
 
-## Safety model
+- `drawindexed` counts and offsets of every mesh, also when they are inside `if` blocks or in a CommandList.
+- The vertex count of each component: `override_vertex_count` and `override_byte_stride`, and the skinning pass `draw = N, 0`, including their LoD sections.
+- The `filename` of index buffers whose file was renamed by the export (for example `CharacterLegs.ib` to `CharacterLegsA.ib`).
+- The vertex counts in `; ObjectName (1280)` comments.
 
-- Source meshes are identified from generated sections and their mesh comments. Each draw section/index buffer is mapped independently, because offsets can restart at zero in sections such as Hair A and Hair B.
-- Repeated target tuples are updated consistently across conditional branches.
-- Meshes are matched by name first: the generated `; Name (count)` comment above a draw (or above the `if` block around it) names that draw in the target as well. A name is used only when it labels exactly one source mesh and one target draw.
-- Draws without a usable name fall back to index counts. Unchanged index-count families are matched first, including repeated counts in their local occurrence order. Changed-count families are accepted only when their frequency and nearest count produce a unique one-to-one match that keeps those meshes in their original order; a guess that reorders them is refused. This supports reordered exports without pairing unrelated meshes by global offset.
-- A target section whose name is not in the source (for example `TextureOverrideCharacterLegs` against a re-exported `TextureOverrideCharacterLegsA`) is paired with the source section that has the same `hash` and `match_first_index`.
-- When the source binds a paired section's `ib`/`vbN` slot to a different file (for example `CharacterLegsA.ib` instead of `CharacterLegs.ib`), the target resource's `filename` is updated to match.
-- Before writing, every synced section is checked against its index buffer on disk: the source meshes must end exactly at the end of the file, and no target draw may read past it.
-- The vertex counts in `; Name (count)` comments are refreshed from the source.
-- A source section with no counterpart in the target stops the run with exit code `2`, because a half-synced INI breaks the mod. Pass `--allow-unsynced` if leaving it out is intended.
-- Target-only groups are preserved and reported.
-- Numerically inconsistent conditional variants are not guessed. Start from a clean customized author INI or provide an explicit reviewed mapping.
-- Draw, `override_vertex_count`, and `override_byte_stride` are transferred for groups present in both files.
-- The program verifies all source-backed tuples and limits before and after writing.
-- If source and target mesh cardinality cannot be reconciled safely, it exits without modifying the file.
+Draws that only exist in your INI are kept as they are.
 
-## Ambiguous customizations
+## Options
 
-For a mod that deliberately merges, removes, or splits source meshes, provide a JSON mapping. A mapping uses old target tuples as keys and new source tuples as values:
+| Option | Meaning |
+|---|---|
+| `--directory <folder>` | Mod folder containing the source and target INI (default: the current folder) |
+| `--source <file>` | The freshly generated INI the numbers come from (default: the single `disabled *.ini`) |
+| `--target <file>` | The customized INI that is updated (default: see [Which files are used](#which-files-are-used)) |
+| `--diff` | Print the changes as a unified diff |
+| `--apply` | Write the changes; without it nothing is written |
+| `--no-backup` | Do not create the `.bak` copy when applying |
+| `--mapping <file.json>` | Use your own mesh mapping, see [Mapping file](#mapping-file) |
+| `--write-mapping-template <file.json>` | After a successful run, save the mapping that was used as JSON |
+| `--allow-unsynced` | Continue when a section of the new export has no matching section in your INI; that section is left unsynced |
+
+`python .\xxmi_ini_sync.py -h` shows the same list.
+
+## When it stops
+
+The tool never guesses. If it cannot match something safely, it prints `ERROR: ...` and does not change your INI.
+
+| Message | What to do |
+|---|---|
+| `Source group ... has no matching section in the target` | The new export has a section your INI lacks. Add it to your INI, or pass `--allow-unsynced` if leaving it out is intended. |
+| `Ambiguous group ...` | Some meshes could not be told apart. Keep the generated `; ObjectName (count)` comments above the draws in your INI (see the tip below), or use a [mapping file](#mapping-file). |
+| `Index buffer check failed` | The `.ib` file does not match the INI's numbers, for example because the export did not finish or the wrong file is loaded. Re-export. |
+| `Source discovery found ...` / `Target discovery ...` | Several INIs qualify. Use `--source` and `--target`. |
+
+**Tip: keep the mesh comments.** Meshes are matched by the `; ObjectName (count)` comments XXMI Tools writes above each draw. If your INI has the same object in several variants (for example under `if $variant == 0` and `else if $variant == 1`), name the objects in Blender `ObjectName`, `ObjectName.001`, `ObjectName.002` in the order they appear in the INI, from top to bottom. The tool then matches them on its own.
+
+## Mapping file
+
+For a mod that deliberately merges, removes or splits meshes, tell the tool which old draw becomes which new one. A mapping uses the old `drawindexed` values of your INI as keys and the new ones from the export as values:
 
 ```json
 {
@@ -85,7 +105,7 @@ For a mod that deliberately merges, removes, or splits source meshes, provide a 
 }
 ```
 
-Use it with:
+Every old draw of a listed section needs an entry. Use it with:
 
 ```powershell
 $mappingFile = Read-Host "Path to the mapping JSON file"
@@ -95,6 +115,8 @@ python .\xxmi_ini_sync.py `
   --apply
 ```
 
-`--write-mapping-template mapping.json` writes the mapping inferred during a successful dry run. Keeping this file with a heavily customized mod makes later updates explicit and reviewable.
+`--write-mapping-template mapping.json` saves the mapping of a successful run. Keeping it with a heavily customized mod makes later updates easy to review. It is only written when the run succeeds, so when a run stops, write the mapping by hand in the format above.
 
-Exit code `0` means success. Exit code `2` means discovery, parsing, ambiguity, or verification failed and the target was not written.
+## Exit codes
+
+`0` means success. `2` means the run stopped and your INI was not changed.
