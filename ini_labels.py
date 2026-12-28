@@ -32,9 +32,9 @@ directly below "; ObjectName (count)" does not replace it.
 
 This module does not use bpy, so it can be tested with plain Python.
 
-The original is in XXMI-INI-Sync. A Blender importer that names its objects
-with these rules keeps an identical copy, so that INI-Sync reads the names of a
-customized INI exactly as the objects were named. Change it here first.
+A Blender importer that names its objects with these rules uses this file
+too, so that INI-Sync reads the names of a customized INI exactly as the
+objects were named.
 """
 import re
 from dataclasses import dataclass, field
