@@ -14,8 +14,7 @@ then wrap draws in toggles and add their own comments above the if blocks:
     endif
 
 DrawLabeler reads such a section line by line and gives every draw its object
-name. (Collections are the TextureOverride parts only; comments never make
-collections.) The rules:
+name. The rules:
 
 1. A comment directly above a draw names that draw (other comments may be
    in between, code lines may not).
@@ -25,6 +24,23 @@ collections.) The rules:
    has its own comment again.
 3. Otherwise the comment above the top-level if names the draw, then the last
    comment of the branch, then the section (the caller's fallback name).
+4. A heading without a vertex count ("; VariantName") above a top-level if
+   also names the unlabelled top-level blocks and draws after it, until the
+   next comment is used:
+
+       ; Main Top
+       if $a == 0
+           drawindexed = ...      Main Top
+       endif
+       if $b == 0
+           drawindexed = ...      Main Top (no comment of its own)
+       endif
+
+   "; ObjectName (1280)" names one mesh, so it ends at its endif.
+
+enclosing_labels() gives the labels of the if blocks around a draw, for a
+caller that groups the draws by them ("; VariantName" above). Which of them
+only group draws and which name one is for the caller to decide.
 
 Commented-out code ("; drawindexed = ...", "; if $x == 1") is ignored, and a
 comment directly above a commented-out draw belongs to that draw. A note
@@ -85,6 +101,8 @@ class Block:
     label: Comment | None
     # The part name in effect before this block, restored once it has ended.
     part_before: str
+    # Tells one labelled branch from another with the same text.
+    label_id: int = 0
 
 
 @dataclass
@@ -109,6 +127,10 @@ class DrawLabeler:
     # over until the next top-level branch).
     _root_label: str = ""
     _root_object: str = ""
+    # Rule 4: the heading that names unlabelled top-level blocks and draws.
+    _heading: str = ""
+    # Never reset, so label ids are unique within one INI.
+    _last_label_id: int = 0
 
     # --- line events -------------------------------------------------------
 
@@ -119,7 +141,7 @@ class DrawLabeler:
         self._previous_line_was_comment = False
         self._blocks.clear()
         self._set_part("")
-        self._root_label = self._root_object = ""
+        self._root_label = self._root_object = self._heading = ""
 
     def comment(self, text: str) -> None:
         """A comment line, without its leading ";"."""
@@ -154,7 +176,7 @@ class DrawLabeler:
     def conditional(self, line: str) -> bool:
         """Handle if / elif / else if / else / endif; False for other lines."""
         if IF_RE.match(line):
-            self._open_block()
+            self._open_block(self._take_fresh_comment())
         elif ELSE_IF_RE.match(line):
             self._next_branch(self._take_fresh_comment())
         elif line.lower() == "else":
@@ -168,6 +190,9 @@ class DrawLabeler:
     def draw(self) -> str:
         """The object name of a live drawindexed line, or "" for none."""
         own = self._take_fresh_comment()
+        if own and not self._blocks:
+            # A top-level draw with its own comment ends the heading (rule 4).
+            self._heading = ""
         if own and self._part_ended:
             # A new comment after an ended part name: that name is over.
             self._set_part(self._part_restore)
@@ -186,7 +211,18 @@ class DrawLabeler:
             or self._root_object
             or nested_label
             or self._comment.text
+            or self._heading
         )
+
+    def enclosing_labels(self) -> list[tuple[int, str]]:
+        """(label id, label) of the labelled if blocks around this line,
+        outermost first. "; ObjectName (count)" mesh labels are left out: they
+        name one mesh, they do not group draws."""
+        return [
+            (block.label_id, block.label.text)
+            for block in self._blocks
+            if block.label and block.label.text and not block.label.is_mesh_label
+        ]
 
     def innermost_label(self) -> str:
         """The label of the innermost labelled if block around this line."""
@@ -204,6 +240,10 @@ class DrawLabeler:
         self._comment_is_fresh = False
         return self._comment
 
+    def _new_label_id(self) -> int:
+        self._last_label_id += 1
+        return self._last_label_id
+
     def _set_part(self, name: str, depth: int = 0) -> None:
         self._part = name
         self._part_depth = depth if name else 0
@@ -214,13 +254,14 @@ class DrawLabeler:
         """The part name to come back to after a block opened now."""
         return self._part_restore if self._part_ended else self._part
 
-    def _open_block(self) -> None:
-        label = self._take_fresh_comment()
+    def _open_block(self, label: Comment | None) -> None:
         # The last comment named the branch, not the draws inside it.
         self._comment = Comment()
-        self._blocks.append(Block(label, self._effective_part()))
+        self._blocks.append(Block(label, self._effective_part(), self._new_label_id()))
         if len(self._blocks) == 1:
-            self._root_label = self._root_object = label.text if label else ""
+            if label:
+                self._heading = "" if label.is_mesh_label else label.text
+            self._root_label = self._root_object = label.text if label else self._heading
             self._set_part("")
         elif label:
             # A labelled nested branch names the mesh parts inside it instead
@@ -230,9 +271,12 @@ class DrawLabeler:
 
     def _next_branch(self, label: Comment | None) -> None:
         """else if / elif / else: a comment directly above labels the branch."""
-        self._comment = Comment()
         if not self._blocks:
+            # A stray "else if" without an if before it (a broken INI): treat
+            # it as an if, so the label above it still applies.
+            self._open_block(label)
             return
+        self._comment = Comment()
         if len(self._blocks) == 1:
             # A new top-level branch: part names of the previous one end, and
             # the label above the if chain names its draws again (rule 3).
@@ -240,6 +284,7 @@ class DrawLabeler:
             self._root_object = self._root_label
         if label:
             self._blocks[-1].label = label
+            self._blocks[-1].label_id = self._new_label_id()
             if len(self._blocks) == 1:
                 self._root_label = self._root_object = label.text
             else:

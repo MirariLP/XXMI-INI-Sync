@@ -405,6 +405,44 @@ class RenamedAndResizedTests(unittest.TestCase):
             {"27,0,0": "30,0,0", "54,27,0": "60,30,0", "27,81,0": "30,90,0", "54,108,0": "60,120,0"},
         )
 
+    def test_heading_names_the_following_unlabelled_blocks(self) -> None:
+        # "; VariantName" (no count) heads several unlabelled blocks; "; ObjectA (10)"
+        # names one mesh and ends at its endif. A stray "else if" keeps its label.
+        target = (
+            "[TextureOverrideHeroBodyA]\n; VariantName\nif $a == 0\n\tdrawindexed = 30, 0, 0\nendif\n"
+            "if $b == 0\n\tdrawindexed = 60, 30, 0\nendif\n"
+            "; ObjectA (10)\nif $c == 0\n\tdrawindexed = 12, 90, 0\nendif\n"
+            "if $d == 0\n\tdrawindexed = 6, 102, 0\nendif\n"
+            "[TextureOverrideHeroHairA]\n; ObjectB\nelse if $e == 1\n\tdrawindexed = 9, 0, 0\nendif\n"
+        )
+        names = sync.target_names(target.splitlines(), "Hero", {"variantname", "objectb"})
+        self.assertEqual(sorted(names["TextureOverrideHeroBodyA"].values()), ["objecta", "variantname", "variantname"])
+        self.assertEqual(list(names["TextureOverrideHeroHairA"].values()), ["objectb"])
+
+    def test_enclosing_labels_leave_out_mesh_labels(self) -> None:
+        from ini_labels import DrawLabeler
+
+        labeler = DrawLabeler()
+        found = []
+        lines = (
+            "; VariantName\nif $variant == 0\n; ObjectA (10)\nif $a == 0\n"
+            "drawindexed = 30, 0, 0\nendif\n; ObjectB\nif $b == 0\ndrawindexed = 6, 30, 0\n"
+            "endif\n; VariantName2\nelse if $variant == 1\ndrawindexed = 9, 36, 0\nendif\n"
+        ).splitlines()
+        for line in lines:
+            if line.startswith(";"):
+                labeler.comment(line[1:].strip())
+                continue
+            labeler.code_line()
+            if not labeler.conditional(line):
+                name = labeler.draw()
+                found.append((name, [label for _, label in labeler.enclosing_labels()]))
+        self.assertEqual(found, [
+            ("ObjectA", ["VariantName"]),
+            ("ObjectB", ["VariantName", "ObjectB"]),
+            ("VariantName2", ["VariantName2"]),
+        ])
+
     def test_draw_with_another_parts_index_buffer_belongs_to_that_part(self) -> None:
         target = (
             "[TextureOverrideHeroBodyA]\nib = ResourceHeroBodyAIB\n; ObjectA (10)\ndrawindexed = 30, 0, 0\n"
