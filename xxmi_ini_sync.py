@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from ini_labels import DrawLabeler
+
 
 SECTION_RE = re.compile(r"^\s*\[([^]]+)]\s*$")
 DRAW_RE = re.compile(r"^(?P<prefix>\s*draw\s*=\s*)(?P<count>\d+)(?P<sep>\s*,\s*)(?P<start>\d+)(?P<suffix>\s*)$", re.I)
@@ -279,13 +281,44 @@ def draw_sections(lines: Sequence[str], mod_name: str, owners: dict[str, str] | 
     return result
 
 
+def draw_lines(lines: Sequence[str], mod_name: str, owners: dict[str, str] | None = None) -> list[tuple[str, int]]:
+    """(draw section, line index) for every drawindexed line, in file order.
+
+    A draw made after "ib = Resource<OtherPart>IB" draws from that part's index buffer, so
+    it belongs to the draw section that binds that buffer first (as the importer and XXMI
+    Tools treat it). Without such a section it stays where it is.
+    """
+    found = draw_sections(lines, mod_name, owners)
+    own_ib: dict[str, str] = {}
+    for name, section in found:
+        for index in range(section.start + 1, section.end):
+            match = SLOT_RE.match(lines[index])
+            if match and match["slot"].lower() == "ib":
+                own_ib.setdefault(name, match["resource"].lower())
+                break
+    owner_of_ib: dict[str, str] = {}
+    for name, resource in own_ib.items():
+        owner_of_ib.setdefault(resource, name)
+    result: list[tuple[str, int]] = []
+    for name, section in found:
+        current_ib: str | None = None
+        for index in range(section.start + 1, section.end):
+            match = SLOT_RE.match(lines[index])
+            if match and match["slot"].lower() == "ib":
+                current_ib = match["resource"].lower()
+            elif INDEX_RE.match(lines[index]):
+                owner = name
+                if current_ib and current_ib != own_ib.get(name):
+                    owner = owner_of_ib.get(current_ib, name)
+                result.append((owner, index))
+    return result
+
+
 def target_draws(lines: Sequence[str], mod_name: str, owners: dict[str, str] | None = None) -> dict[str, list[tuple[int, Tuple3]]]:
     result: dict[str, list[tuple[int, Tuple3]]] = defaultdict(list)
-    for name, section in draw_sections(lines, mod_name, owners):
-        for index in range(section.start + 1, section.end):
-            match = INDEX_RE.match(lines[index])
-            if match:
-                result[name].append((index, Tuple3.from_match(match)))
+    for name, index in draw_lines(lines, mod_name, owners):
+        match = INDEX_RE.match(lines[index]); assert match
+        result[name].append((index, Tuple3.from_match(match)))
     return dict(result)
 
 
@@ -297,35 +330,39 @@ def target_names(
 ) -> dict[str, dict[int, str]]:
     """Mesh name for each drawindexed line of the target, read from its comments.
 
-    Customized INIs keep the generated "; Name (count)" comment above the condition that
-    wraps a draw. A name applies to the draws that follow it until the next name, the end of
-    the if-block it precedes, or the end of the top-level draw it precedes. Comments that do
-    not look like mesh names (and are not names known from the source) are ignored.
+    The names follow the same rules as the importer that named the Blender objects
+    (ini_labels.DrawLabeler): the comment directly above a draw, else the part name of the
+    if block around it, else the label above the top-level if. A name is used only when it
+    is a "; Name (count)" comment of the section or a name known from the source.
     """
     known = known or set()
+    owner_of_line = dict((index, name) for name, index in draw_lines(lines, mod_name, owners))
     result: dict[str, dict[int, str]] = defaultdict(dict)
-    for name, section in draw_sections(lines, mod_name, owners):
-        current: str | None = None
-        depth = 0
+    for _name, section in draw_sections(lines, mod_name, owners):
+        labeler = DrawLabeler()
+        labeler.start_section()
+        mesh_labels: set[str] = set()
         for index in range(section.start + 1, section.end):
             text = lines[index].strip()
-            comment = COMMENT_RE.match(lines[index])
-            if comment and comment.group(1):
-                if MESH_COMMENT_RE.match(comment.group(1)) or mesh_key(comment.group(1)) in known:
-                    current = mesh_key(comment.group(1))
+            if not text:
                 continue
-            lowered = text.lower()
-            if re.match(r"^if\b", lowered):
-                depth += 1
-            elif lowered == "endif":
-                depth = max(depth - 1, 0)
-                if depth == 0:
-                    current = None
+            if text.startswith(";"):
+                if MESH_COMMENT_RE.match(text[1:].strip()):
+                    mesh_labels.add(mesh_key(text[1:]))
+                labeler.comment(text[1:].strip())
+                continue
+            labeler.code_line()
+            if labeler.conditional(text):
+                continue
+            if "=" not in text:
+                continue
+            key = re.sub(r"^(?:(?:global|persist|local)\s+)+", "", text.split("=", 1)[0].strip(), flags=re.I).lower()
+            if key != "drawindexed":
+                labeler.statement()
             elif INDEX_RE.match(lines[index]):
-                if current:
-                    result[name][index] = current
-                if depth == 0:
-                    current = None
+                name = mesh_key(labeler.draw())
+                if name and (name in known or name in mesh_labels):
+                    result[owner_of_line[index]][index] = name
     return dict(result)
 
 

@@ -381,6 +381,40 @@ class RenamedAndResizedTests(unittest.TestCase):
             ["; ObjectName (10)", "drawindexed = 30, 0, 0", "; ObjectName (20)", "drawindexed = 60, 30, 0"],
         )
 
+    def test_label_above_an_if_chain_names_the_draws_of_every_branch(self) -> None:
+        # "; ObjectA (10)" names the unlabelled draw in both branches; the nested
+        # "; ObjectB (20)" must not carry over into the else-if branch.
+        source = (
+            "[TextureOverrideHeroBodyA]\n; ObjectA (10)\ndrawindexed = 30, 0, 0\n; ObjectB (20)\ndrawindexed = 60, 30, 0\n"
+            "; ObjectA.001 (10)\ndrawindexed = 30, 90, 0\n; ObjectB.001 (20)\ndrawindexed = 60, 120, 0\n"
+        )
+        target = (
+            "[TextureOverrideHeroBodyA]\n; ObjectA (9)\nif $variant == 0\n\tif $toggle == 0\n\t\tdrawindexed = 27, 0, 0\n\tendif\n"
+            "\t; ObjectB (18)\n\tif $part == 0\n\t\tdrawindexed = 54, 27, 0\n\tendif\n"
+            "elif $variant == 1\n\tif $toggle == 0\n\t\tdrawindexed = 27, 81, 0\n\tendif\n"
+            "\t; ObjectB (18)\n\tif $part == 0\n\t\tdrawindexed = 54, 108, 0\n\tendif\nendif\n"
+        )
+        names = sync.target_names(target.splitlines(), "Hero")
+        self.assertEqual(sorted(names["TextureOverrideHeroBodyA"].values()), ["objecta", "objecta", "objectb", "objectb"])
+        src = sync.source_meshes(source.splitlines(), "Hero")
+        tgt = sync.target_draws(target.splitlines(), "Hero")
+        plans, _, _ = sync.make_plans(src, tgt, {}, names)
+        self.assertEqual(plans[0].confidence, "mesh names")
+        self.assertEqual(
+            {old.compact(): new.compact() for old, new in plans[0].mapping.items()},
+            {"27,0,0": "30,0,0", "54,27,0": "60,30,0", "27,81,0": "30,90,0", "54,108,0": "60,120,0"},
+        )
+
+    def test_draw_with_another_parts_index_buffer_belongs_to_that_part(self) -> None:
+        target = (
+            "[TextureOverrideHeroBodyA]\nib = ResourceHeroBodyAIB\n; ObjectA (10)\ndrawindexed = 30, 0, 0\n"
+            "[TextureOverrideHeroTopA]\nib = ResourceHeroTopAIB\n; ObjectB (5)\ndrawindexed = 12, 0, 0\n"
+            "ib = ResourceHeroBodyAIB\ndrawindexed = 30, 0, 0\n"
+        )
+        tgt = sync.target_draws(target.splitlines(), "Hero")
+        self.assertEqual([value.compact() for _, value in tgt["TextureOverrideHeroBodyA"]], ["30,0,0", "30,0,0"])
+        self.assertEqual([value.compact() for _, value in tgt["TextureOverrideHeroTopA"]], ["12,0,0"])
+
 
 COMMAND_LIST_SOURCE = """; Hero
 [TextureOverrideHeroBodyA]
